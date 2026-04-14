@@ -1294,3 +1294,173 @@ body.dark-mode .file-link {
 body.dark-mode .file-link:hover {
     background-color: var(--bg-secondary);
 }
+
+/* DCR (Dynamic Client Registration) Styles */
+.dcr-mode-tabs {
+    display: flex;
+    gap: 0;
+    margin-bottom: 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    overflow: hidden;
+}
+
+.dcr-mode-tab {
+    flex: 1;
+    padding: 8px 12px;
+    border: none;
+    background: var(--bg-tertiary);
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 0.8em;
+    transition: background-color 0.2s, color 0.2s;
+    border-right: 1px solid var(--border-color);
+}
+
+.dcr-mode-tab:last-child {
+    border-right: none;
+}
+
+.dcr-mode-tab:hover {
+    background: var(--bg-secondary);
+}
+
+.dcr-mode-tab.active {
+    background: var(--button-bg);
+    color: white;
+}
+
+.sa-key-textarea {
+    width: 100%;
+    min-height: 80px;
+    padding: 8px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background-color: var(--input-bg);
+    color: var(--text-primary);
+    font-family: monospace;
+    font-size: 0.8em;
+    resize: vertical;
+    box-sizing: border-box;
+}
+
+.dcr-action-btn {
+    width: 100%;
+    padding: 10px 15px;
+    border: none;
+    background-color: var(--button-bg);
+    color: white;
+    border-radius: 4px;
+    cursor: pointer;
+    margin-top: 12px;
+    font-size: 0.9em;
+    transition: opacity 0.2s;
+}
+
+.dcr-action-btn:hover:not(:disabled) {
+    opacity: 0.9;
+}
+
+.dcr-action-btn:disabled {
+    background-color: var(--bg-tertiary);
+    color: var(--text-secondary);
+    cursor: not-allowed;
+    border: 1px solid var(--border-color);
+}
+
+.dcr-action-btn-secondary {
+    background-color: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border-color);
+}
+
+.dcr-action-btn-secondary:hover:not(:disabled) {
+    background-color: var(--bg-secondary);
+}
+
+.dcr-step-indicator {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    margin-top: 12px;
+    padding: 8px;
+    font-size: 0.8em;
+}
+
+.dcr-step {
+    padding: 4px 8px;
+    border-radius: 4px;
+    white-space: nowrap;
+}
+
+.dcr-step.pending {
+    color: var(--text-secondary);
+    opacity: 0.5;
+}
+
+.dcr-step.active {
+    color: var(--button-bg);
+    font-weight: bold;
+}
+
+.dcr-step.completed {
+    color: var(--success-color);
+}
+
+.dcr-step-arrow {
+    color: var(--text-secondary);
+    font-size: 0.9em;
+}
+
+.dcr-result {
+    padding: 8px 12px;
+    margin-bottom: 8px;
+    border-radius: 4px;
+    background: var(--bg-tertiary);
+    font-size: 0.85em;
+    border: 1px solid var(--border-color);
+}
+
+.dcr-success {
+    color: var(--success-color);
+    font-weight: bold;
+}
+
+.dcr-error {
+    color: var(--error-color);
+    font-weight: bold;
+}
+
+.dcr-warning {
+    color: var(--warning-color);
+    font-weight: bold;
+}
+
+.dcr-token-status {
+    padding: 8px 12px;
+    margin-top: 8px;
+    border-radius: 4px;
+    background: var(--bg-tertiary);
+    font-size: 0.85em;
+    border: 1px solid var(--border-color);
+}
+
+.dcr-manual-code {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-color);
+}
+
+.dcr-auth-url-display {
+    width: 100%;
+    padding: 6px 8px;
+    margin: 4px 0;
+    font-size: 0.8em;
+    font-family: monospace;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background-color: var(--bg-tertiary);
+    color: var(--text-primary);
+    box-sizing: border-box;
+}

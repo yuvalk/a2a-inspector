@@ -189,6 +189,43 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   const attachments: Attachment[] = [];
 
+  // DCR state
+  interface DcrState {
+    targetUrl: string;
+    authorizationUrl: string;
+    tokenUrl: string;
+    scopes: Record<string, string>;
+    clientId: string;
+    redirectUri: string;
+    isRegistered: boolean;
+    hasToken: boolean;
+    lastState?: string;
+  }
+
+  let dcrState: DcrState = {
+    targetUrl: '',
+    authorizationUrl: '',
+    tokenUrl: '',
+    scopes: {},
+    clientId: '',
+    redirectUri: '',
+    isRegistered: false,
+    hasToken: false,
+  };
+
+  const resetDcrState = () => {
+    dcrState = {
+      targetUrl: '',
+      authorizationUrl: '',
+      tokenUrl: '',
+      scopes: {},
+      clientId: '',
+      redirectUri: '',
+      isRegistered: false,
+      hasToken: false,
+    };
+  };
+
   debugHandle.addEventListener('mousedown', (e: MouseEvent) => {
     const target = e.target as HTMLElement;
     if (target === debugHandle || target.tagName === 'SPAN') {
@@ -266,6 +303,250 @@ document.addEventListener('DOMContentLoaded', () => {
     return group;
   };
 
+  const renderDcrModeContent = (mode: string, container: HTMLElement) => {
+    container.replaceChildren();
+
+    switch (mode) {
+      case 'sa-key': {
+        // Service account key textarea
+        const saKeyGroup = document.createElement('div');
+        saKeyGroup.className = 'auth-input-group';
+        const saKeyLabel = document.createElement('label');
+        saKeyLabel.htmlFor = 'dcr-sa-key';
+        saKeyLabel.textContent = 'Service Account Key (JSON)';
+        const saKeyTextarea = document.createElement('textarea');
+        saKeyTextarea.id = 'dcr-sa-key';
+        saKeyTextarea.className = 'sa-key-textarea';
+        saKeyTextarea.placeholder = 'Paste service account key JSON here...';
+        saKeyGroup.appendChild(saKeyLabel);
+        saKeyGroup.appendChild(saKeyTextarea);
+        container.appendChild(saKeyGroup);
+
+        container.appendChild(
+          createAuthInput(
+            'dcr-audience',
+            'Audience',
+            'text',
+            'e.g., https://mycompany.com',
+          ),
+        );
+        container.appendChild(
+          createAuthInput(
+            'dcr-subject',
+            'Subject (Procurement Account ID)',
+            'text',
+            'Procurement account ID',
+          ),
+        );
+        container.appendChild(
+          createAuthInput(
+            'dcr-order-id',
+            'Order ID',
+            'text',
+            'Marketplace order ID',
+          ),
+        );
+
+        // Show common fields including target URL
+        const commonFields = document.getElementById('dcr-common-fields');
+        if (commonFields) commonFields.style.display = '';
+        break;
+      }
+
+      case 'presigned-jwt': {
+        const jwtGroup = document.createElement('div');
+        jwtGroup.className = 'auth-input-group';
+        const jwtLabel = document.createElement('label');
+        jwtLabel.htmlFor = 'dcr-presigned-jwt';
+        jwtLabel.textContent = 'Software Statement JWT';
+        const jwtTextarea = document.createElement('textarea');
+        jwtTextarea.id = 'dcr-presigned-jwt';
+        jwtTextarea.className = 'sa-key-textarea';
+        jwtTextarea.placeholder =
+          'Paste pre-signed software statement JWT here...';
+        jwtGroup.appendChild(jwtLabel);
+        jwtGroup.appendChild(jwtTextarea);
+        container.appendChild(jwtGroup);
+
+        // Show common fields including target URL
+        const commonFields = document.getElementById('dcr-common-fields');
+        if (commonFields) commonFields.style.display = '';
+        break;
+      }
+
+      case 'manual-creds': {
+        container.appendChild(
+          createAuthInput(
+            'dcr-client-id',
+            'Client ID',
+            'text',
+            'Enter client ID',
+          ),
+        );
+        container.appendChild(
+          createAuthInput(
+            'dcr-client-secret',
+            'Client Secret',
+            'password',
+            'Enter client secret',
+          ),
+        );
+
+        // Hide target URL for manual mode (no DCR POST needed)
+        const commonFields = document.getElementById('dcr-common-fields');
+        if (commonFields) commonFields.style.display = 'none';
+        break;
+      }
+    }
+  };
+
+  const getActiveMode = (): string => {
+    const activeTab = document.querySelector(
+      '.dcr-mode-tab.active',
+    ) as HTMLElement;
+    return activeTab?.dataset.mode || 'sa-key';
+  };
+
+  const handleDcrRegister = () => {
+    const mode = getActiveMode();
+    const registerBtn = document.getElementById(
+      'dcr-register-btn',
+    ) as HTMLButtonElement;
+    if (registerBtn) {
+      registerBtn.disabled = true;
+      registerBtn.textContent = 'Registering...';
+    }
+
+    const redirectUri = getInputValue('dcr-redirect-uri');
+    dcrState.redirectUri = redirectUri;
+
+    switch (mode) {
+      case 'sa-key': {
+        const saKeyText = (
+          document.getElementById('dcr-sa-key') as HTMLTextAreaElement
+        )?.value.trim();
+        if (!saKeyText) {
+          alert('Please provide a service account key JSON.');
+          if (registerBtn) {
+            registerBtn.disabled = false;
+            registerBtn.textContent = 'Register Client';
+          }
+          return;
+        }
+        let saKey;
+        try {
+          saKey = JSON.parse(saKeyText);
+        } catch {
+          alert('Invalid JSON in service account key.');
+          if (registerBtn) {
+            registerBtn.disabled = false;
+            registerBtn.textContent = 'Register Client';
+          }
+          return;
+        }
+        if (!saKey.private_key || !saKey.client_email) {
+          alert(
+            'Service account key must contain private_key and client_email fields.',
+          );
+          if (registerBtn) {
+            registerBtn.disabled = false;
+            registerBtn.textContent = 'Register Client';
+          }
+          return;
+        }
+        socket.emit('dcr_register', {
+          mode: 'sa_key',
+          serviceAccountKey: saKey,
+          audience: getInputValue('dcr-audience'),
+          subject: getInputValue('dcr-subject'),
+          orderId: getInputValue('dcr-order-id'),
+          redirectUri,
+          targetUrl: getInputValue('dcr-target-url'),
+        });
+        break;
+      }
+      case 'presigned-jwt': {
+        const jwt = (
+          document.getElementById('dcr-presigned-jwt') as HTMLTextAreaElement
+        )?.value.trim();
+        if (!jwt) {
+          alert('Please provide a pre-signed software statement JWT.');
+          if (registerBtn) {
+            registerBtn.disabled = false;
+            registerBtn.textContent = 'Register Client';
+          }
+          return;
+        }
+        socket.emit('dcr_register', {
+          mode: 'presigned_jwt',
+          softwareStatement: jwt,
+          targetUrl: getInputValue('dcr-target-url'),
+          redirectUri,
+        });
+        break;
+      }
+      case 'manual-creds': {
+        const clientId = getInputValue('dcr-client-id');
+        const clientSecret = getInputValue('dcr-client-secret');
+        if (!clientId || !clientSecret) {
+          alert('Please provide both Client ID and Client Secret.');
+          if (registerBtn) {
+            registerBtn.disabled = false;
+            registerBtn.textContent = 'Register Client';
+          }
+          return;
+        }
+        socket.emit('dcr_register', {
+          mode: 'manual',
+          clientId,
+          clientSecret,
+          redirectUri,
+        });
+        break;
+      }
+    }
+  };
+
+  const handleOAuth2Authorize = () => {
+    socket.emit('oauth2_get_auth_url', {
+      redirectUri: getInputValue('dcr-redirect-uri'),
+    });
+  };
+
+  const handleManualCodeExchange = () => {
+    const code = getInputValue('dcr-auth-code');
+    if (!code) {
+      alert('Please enter the authorization code.');
+      return;
+    }
+    // We don't have the state on the frontend for manual entry,
+    // so send without state -- backend will use stored state
+    socket.emit('oauth2_exchange_code', {
+      code,
+      state: dcrState.lastState || '',
+    });
+  };
+
+  const updateDcrStepIndicator = () => {
+    const indicator = document.getElementById('dcr-step-indicator');
+    if (!indicator) return;
+
+    const steps = [
+      {label: '1. Register', completed: dcrState.isRegistered},
+      {label: '2. Authorize', completed: dcrState.hasToken},
+      {label: '3. Connect', completed: false},
+    ];
+
+    indicator.innerHTML = steps
+      .map((step, i) => {
+        let cls = 'dcr-step pending';
+        if (step.completed) cls = 'dcr-step completed';
+        else if (i === 0 || steps[i - 1].completed) cls = 'dcr-step active';
+        return `<span class="${cls}">${step.label}</span>`;
+      })
+      .join('<span class="dcr-step-arrow">\u2192</span>');
+  };
+
   // Auth type change handler
   const renderAuthInputs = (authType: string) => {
     authInputsContainer.replaceChildren();
@@ -324,6 +605,138 @@ document.addEventListener('DOMContentLoaded', () => {
           ),
         );
         break;
+
+      case 'oauth2-dcr': {
+        // Mode selector tabs
+        const tabContainer = document.createElement('div');
+        tabContainer.className = 'dcr-mode-tabs';
+
+        const modes = [
+          {id: 'sa-key', label: 'Service Account Key'},
+          {id: 'presigned-jwt', label: 'Pre-signed JWT'},
+          {id: 'manual-creds', label: 'Manual Credentials'},
+        ];
+
+        const modeContent = document.createElement('div');
+        modeContent.id = 'dcr-mode-content';
+
+        modes.forEach((mode, index) => {
+          const tab = document.createElement('button');
+          tab.type = 'button';
+          tab.className = `dcr-mode-tab${index === 0 ? ' active' : ''}`;
+          tab.textContent = mode.label;
+          tab.dataset.mode = mode.id;
+          tab.addEventListener('click', () => {
+            tabContainer
+              .querySelectorAll('.dcr-mode-tab')
+              .forEach(t => t.classList.remove('active'));
+            tab.classList.add('active');
+            renderDcrModeContent(mode.id, modeContent);
+          });
+          tabContainer.appendChild(tab);
+        });
+
+        authInputsContainer.appendChild(tabContainer);
+        authInputsContainer.appendChild(modeContent);
+
+        // Render default mode
+        renderDcrModeContent('sa-key', modeContent);
+
+        // Common fields section
+        const commonSection = document.createElement('div');
+        commonSection.id = 'dcr-common-fields';
+
+        commonSection.appendChild(
+          createAuthInput(
+            'dcr-target-url',
+            'DCR Target URL',
+            'text',
+            'Auto-detected from agent card',
+          ),
+        );
+        commonSection.appendChild(
+          createAuthInput(
+            'dcr-redirect-uri',
+            'Redirect URI',
+            'text',
+            `${window.location.origin}/oauth2/callback`,
+            `${window.location.origin}/oauth2/callback`,
+          ),
+        );
+        authInputsContainer.appendChild(commonSection);
+
+        // Register button
+        const registerBtn = document.createElement('button');
+        registerBtn.type = 'button';
+        registerBtn.id = 'dcr-register-btn';
+        registerBtn.textContent = 'Register Client';
+        registerBtn.className = 'dcr-action-btn';
+        registerBtn.addEventListener('click', handleDcrRegister);
+        authInputsContainer.appendChild(registerBtn);
+
+        // Step indicator
+        const stepIndicator = document.createElement('div');
+        stepIndicator.id = 'dcr-step-indicator';
+        stepIndicator.className = 'dcr-step-indicator';
+        authInputsContainer.appendChild(stepIndicator);
+        updateDcrStepIndicator();
+
+        // OAuth2 section (hidden until registration succeeds)
+        const oauth2Section = document.createElement('div');
+        oauth2Section.id = 'dcr-oauth2-section';
+        oauth2Section.style.display = 'none';
+
+        const resultDiv = document.createElement('div');
+        resultDiv.id = 'dcr-result';
+        resultDiv.className = 'dcr-result';
+        oauth2Section.appendChild(resultDiv);
+
+        const authorizeBtn = document.createElement('button');
+        authorizeBtn.type = 'button';
+        authorizeBtn.id = 'dcr-authorize-btn';
+        authorizeBtn.textContent = 'Authorize';
+        authorizeBtn.className = 'dcr-action-btn';
+        authorizeBtn.addEventListener('click', handleOAuth2Authorize);
+        oauth2Section.appendChild(authorizeBtn);
+
+        // Manual code entry fallback
+        const manualCodeDiv = document.createElement('div');
+        manualCodeDiv.className = 'dcr-manual-code';
+        manualCodeDiv.appendChild(
+          createAuthInput(
+            'dcr-auth-code',
+            'Authorization Code',
+            'text',
+            'Paste authorization code here',
+          ),
+        );
+        const exchangeBtn = document.createElement('button');
+        exchangeBtn.type = 'button';
+        exchangeBtn.id = 'dcr-exchange-btn';
+        exchangeBtn.textContent = 'Exchange Code';
+        exchangeBtn.className = 'dcr-action-btn dcr-action-btn-secondary';
+        exchangeBtn.addEventListener('click', handleManualCodeExchange);
+        manualCodeDiv.appendChild(exchangeBtn);
+        oauth2Section.appendChild(manualCodeDiv);
+
+        // Token status
+        const tokenStatus = document.createElement('div');
+        tokenStatus.id = 'dcr-token-status';
+        tokenStatus.className = 'dcr-token-status';
+        oauth2Section.appendChild(tokenStatus);
+
+        authInputsContainer.appendChild(oauth2Section);
+
+        // Auto-populate from detected DCR state
+        if (dcrState.targetUrl) {
+          const targetInput = document.getElementById(
+            'dcr-target-url',
+          ) as HTMLInputElement;
+          if (targetInput) targetInput.value = dcrState.targetUrl;
+        }
+
+        break;
+      }
 
       case 'none':
       default:
@@ -614,6 +1027,10 @@ document.addEventListener('DOMContentLoaded', () => {
         break;
       }
 
+      case 'oauth2-dcr':
+        // Token is managed server-side via dcr_sessions
+        break;
+
       case 'none':
       default:
         break;
@@ -676,6 +1093,63 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   };
 
+  const DCR_EXTENSION_URI =
+    'https://cloud.google.com/marketplace/docs/partners/ai-agents/setup-dcr';
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const detectDcrAndOAuth2 = (card: any) => {
+    // Check capabilities.extensions for DCR
+    const extensions = card.capabilities?.extensions || [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const dcrExtension = extensions.find(
+      (ext: any) => ext.uri === DCR_EXTENSION_URI,
+    );
+
+    if (dcrExtension?.params?.target_url) {
+      dcrState.targetUrl = dcrExtension.params.target_url;
+    }
+
+    // Check securitySchemes for OAuth2 (handle both camelCase and snake_case)
+    const securitySchemes = card.securitySchemes || card.security_schemes || {};
+    for (const [, scheme] of Object.entries(securitySchemes)) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const s = scheme as any;
+      // Handle RootModel wrapper from a2a-sdk
+      const schemeData = s.root || s;
+      if (schemeData.type === 'oauth2') {
+        const authCodeFlow =
+          schemeData.flows?.authorizationCode ||
+          schemeData.flows?.authorization_code;
+        if (authCodeFlow) {
+          dcrState.authorizationUrl =
+            authCodeFlow.authorizationUrl ||
+            authCodeFlow.authorization_url ||
+            '';
+          dcrState.tokenUrl =
+            authCodeFlow.tokenUrl || authCodeFlow.token_url || '';
+          dcrState.scopes = authCodeFlow.scopes || {};
+        }
+      }
+    }
+
+    // Send OAuth2 config to backend
+    if (dcrState.authorizationUrl && dcrState.tokenUrl) {
+      socket.emit('dcr_set_oauth2_config', {
+        authorizationUrl: dcrState.authorizationUrl,
+        tokenUrl: dcrState.tokenUrl,
+        scopes: dcrState.scopes,
+      });
+    }
+
+    // Auto-populate DCR target URL if the oauth2-dcr auth type is selected
+    if (dcrState.targetUrl) {
+      const targetInput = document.getElementById(
+        'dcr-target-url',
+      ) as HTMLInputElement;
+      if (targetInput) targetInput.value = dcrState.targetUrl;
+    }
+  };
+
   connectBtn.addEventListener('click', async () => {
     let agentCardUrl = agentCardUrlInput.value.trim();
     if (!agentCardUrl) {
@@ -729,6 +1203,10 @@ document.addEventListener('DOMContentLoaded', () => {
         window.hljs.highlightElement(agentCardCodeContent);
       } else {
         console.warn('highlight.js not loaded. Syntax highlighting skipped.');
+      }
+
+      if (data.card) {
+        detectDcrAndOAuth2(data.card);
       }
 
       validationErrorsContainer.innerHTML =
@@ -1136,6 +1614,105 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     isProcessingLogQueue = false;
   }
+
+  // DCR Socket.IO event listeners
+  socket.on(
+    'dcr_registered',
+    (data: {status: string; clientId?: string; message?: string}) => {
+      const registerBtn = document.getElementById(
+        'dcr-register-btn',
+      ) as HTMLButtonElement;
+      if (registerBtn) {
+        registerBtn.disabled = false;
+        registerBtn.textContent = 'Register Client';
+      }
+
+      if (data.status === 'success' && data.clientId) {
+        dcrState.isRegistered = true;
+        dcrState.clientId = data.clientId;
+        updateDcrStepIndicator();
+
+        // Show OAuth2 section
+        const oauth2Section = document.getElementById('dcr-oauth2-section');
+        if (oauth2Section) oauth2Section.style.display = '';
+
+        const resultDiv = document.getElementById('dcr-result');
+        if (resultDiv) {
+          resultDiv.innerHTML = `<span class="dcr-success">Client registered successfully</span><br><small>Client ID: ${DOMPurify.sanitize(data.clientId)}</small>`;
+        }
+      } else {
+        const resultDiv =
+          document.getElementById('dcr-result') ||
+          document.getElementById('dcr-step-indicator');
+        if (resultDiv) {
+          resultDiv.innerHTML = `<span class="dcr-error">Registration failed: ${DOMPurify.sanitize(data.message || 'Unknown error')}</span>`;
+        }
+      }
+    },
+  );
+
+  socket.on('oauth2_auth_url', (data: {authUrl: string; state: string}) => {
+    dcrState.lastState = data.state;
+
+    // Try to open popup
+    const popup = window.open(
+      data.authUrl,
+      'oauth2_auth',
+      'width=600,height=700,menubar=no,toolbar=no',
+    );
+    if (!popup || popup.closed) {
+      // Popup blocked -- show URL for manual copy
+      const resultDiv = document.getElementById('dcr-result');
+      if (resultDiv) {
+        resultDiv.innerHTML = `<span class="dcr-warning">Popup blocked. Open this URL manually:</span><br>
+          <input type="text" class="dcr-auth-url-display" value="${DOMPurify.sanitize(data.authUrl)}" readonly onclick="this.select()">
+          <small>After authorizing, paste the code in the field below.</small>`;
+      }
+    }
+  });
+
+  socket.on(
+    'oauth2_token_received',
+    (data: {
+      status: string;
+      expiresIn?: number;
+      tokenType?: string;
+      message?: string;
+    }) => {
+      if (data.status === 'success') {
+        dcrState.hasToken = true;
+        updateDcrStepIndicator();
+
+        const tokenStatus = document.getElementById('dcr-token-status');
+        if (tokenStatus) {
+          const expiryText = data.expiresIn
+            ? ` (expires in ${Math.round(data.expiresIn / 60)} minutes)`
+            : '';
+          tokenStatus.innerHTML = `<span class="dcr-success">Authenticated${expiryText}</span><br><small>Token type: ${DOMPurify.sanitize(data.tokenType || 'Bearer')}</small>`;
+        }
+
+        // Hide authorize button since we have a token
+        const authorizeBtn = document.getElementById('dcr-authorize-btn');
+        if (authorizeBtn) authorizeBtn.style.display = 'none';
+      } else {
+        const tokenStatus = document.getElementById('dcr-token-status');
+        if (tokenStatus) {
+          tokenStatus.innerHTML = `<span class="dcr-error">Token exchange failed: ${DOMPurify.sanitize(data.message || 'Unknown error')}</span>`;
+        }
+      }
+    },
+  );
+
+  // OAuth2 callback handler (receives authorization code from popup)
+  window.addEventListener('message', (event: MessageEvent) => {
+    if (event.origin !== window.location.origin) return;
+    if (event.data?.type === 'oauth2_callback') {
+      socket.emit('oauth2_exchange_code', {
+        code: event.data.code,
+        state: event.data.state,
+      });
+    }
+  });
 
   socket.on('debug_log', (log: DebugLog) => {
     const logEntry = document.createElement('div');
