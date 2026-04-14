@@ -1,11 +1,16 @@
+import base64
+import hashlib
 import logging
+import secrets
+import time
 
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote_plus, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
 import bleach
 import httpx
+import jwt
 import socketio
 import validators
 
@@ -55,9 +60,7 @@ app = FastAPI()
 # to the specific frontend domain, not a wildcard '*'.
 sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
 socket_app = socketio.ASGIApp(sio)
-app.mount('/socket.io', socket_app)
 
-app.mount('/static', StaticFiles(directory='../frontend/public'), name='static')
 templates = Jinja2Templates(directory='../frontend/public')
 
 # ==============================================================================
@@ -68,6 +71,7 @@ templates = Jinja2Templates(directory='../frontend/public')
 # transient connections, this is acceptable. For a scalable production service,
 # a more robust state management solution (e.g., Redis) would be required.
 clients: dict[str, tuple[httpx.AsyncClient, Client, AgentCard, str]] = {}
+dcr_sessions: dict[str, dict[str, Any]] = {}
 
 
 # ==============================================================================
@@ -247,6 +251,7 @@ async def handle_disconnect(sid: str) -> None:
         httpx_client, _, _, _ = clients.pop(sid)
         await httpx_client.aclose()
         logger.info(f'Cleaned up client for {sid}')
+    dcr_sessions.pop(sid, None)
 
 
 @sio.on('initialize_client')
@@ -255,6 +260,12 @@ async def handle_initialize_client(sid: str, data: dict[str, Any]) -> None:
     agent_card_url = data.get('url')
 
     custom_headers = data.get('customHeaders', {})
+
+    # Inject DCR access token if available
+    if sid in dcr_sessions and dcr_sessions[sid].get('access_token'):
+        custom_headers['Authorization'] = (
+            f'Bearer {dcr_sessions[sid]["access_token"]}'
+        )
 
     if not agent_card_url:
         await sio.emit(
@@ -374,6 +385,428 @@ async def handle_send_message(sid: str, json_data: dict[str, Any]) -> None:
             {'error': f'Failed to send message: {e}', 'id': message_id},
             to=sid,
         )
+
+
+# ==============================================================================
+# DCR and OAuth2 Socket.IO Event Handlers
+# ==============================================================================
+
+
+@sio.on('dcr_set_oauth2_config')
+async def handle_dcr_set_oauth2_config(sid: str, data: dict[str, Any]) -> None:
+    """Handle the 'dcr_set_oauth2_config' socket.io event."""
+    if sid not in dcr_sessions:
+        dcr_sessions[sid] = {}
+    dcr_sessions[sid]['oauth2_config'] = {
+        'authorization_url': data.get('authorizationUrl'),
+        'token_url': data.get('tokenUrl'),
+        'scopes': data.get('scopes', {}),
+    }
+
+
+@sio.on('dcr_register')
+async def handle_dcr_register(sid: str, data: dict[str, Any]) -> None:
+    """Handle the 'dcr_register' socket.io event.
+
+    Supports three modes:
+    - sa_key: Sign a JWT from a service account key and POST to DCR endpoint
+    - presigned_jwt: POST a pre-signed software statement to DCR endpoint
+    - manual: Directly provide client_id and client_secret
+    """
+    mode = data.get('mode')
+    event_id = f'dcr-register-{int(time.time())}'
+
+    if sid not in dcr_sessions:
+        dcr_sessions[sid] = {}
+
+    try:
+        if mode == 'sa_key':
+            sa_key = data.get('serviceAccountKey', {})
+            private_key = sa_key.get('private_key', '')
+            client_email = sa_key.get('client_email', '')
+            redirect_uri = data.get('redirectUri', '')
+            target_url = data.get('targetUrl', '')
+
+            now = int(time.time())
+            jwt_payload = {
+                'iss': f'https://www.googleapis.com/service_accounts/v1/metadata/x509/{quote_plus(client_email)}',
+                'sub': data.get('subject', ''),
+                'aud': data.get('audience', ''),
+                'google.order': data.get('orderId', ''),
+                'auth_app_redirect_uris': [redirect_uri],
+                'iat': now,
+                'exp': now + 3600,
+            }
+
+            software_statement = jwt.encode(
+                jwt_payload, private_key, algorithm='RS256'
+            )
+
+            await _dcr_post_software_statement(
+                sid,
+                event_id,
+                target_url,
+                software_statement,
+                {
+                    'url': target_url,
+                    'payload': json_payload_for_log(jwt_payload),
+                },
+            )
+            dcr_sessions[sid]['redirect_uri'] = redirect_uri
+
+        elif mode == 'presigned_jwt':
+            software_statement = data.get('softwareStatement', '')
+            target_url = data.get('targetUrl', '')
+
+            await _dcr_post_software_statement(
+                sid,
+                event_id,
+                target_url,
+                software_statement,
+                {
+                    'url': target_url,
+                    'payload': {'software_statement': '(presigned)'},
+                },
+            )
+
+        elif mode == 'manual':
+            dcr_sessions[sid]['client_id'] = data.get('clientId')
+            dcr_sessions[sid]['client_secret'] = data.get('clientSecret')
+
+            await sio.emit(
+                'dcr_registered',
+                {'status': 'success', 'clientId': data.get('clientId')},
+                to=sid,
+            )
+
+        else:
+            await sio.emit(
+                'dcr_registered',
+                {'status': 'error', 'message': f'Unknown mode: {mode}'},
+                to=sid,
+            )
+
+    except (httpx.HTTPError, jwt.PyJWTError) as e:
+        logger.error(f'DCR registration failed for {sid}: {e}', exc_info=True)
+        await sio.emit(
+            'dcr_registered',
+            {'status': 'error', 'message': str(e)},
+            to=sid,
+        )
+    except Exception as e:
+        logger.error(f'DCR registration failed for {sid}: {e}', exc_info=True)
+        await sio.emit(
+            'dcr_registered',
+            {'status': 'error', 'message': str(e)},
+            to=sid,
+        )
+
+
+@sio.on('oauth2_get_auth_url')
+async def handle_oauth2_get_auth_url(sid: str, data: dict[str, Any]) -> None:
+    """Handle the 'oauth2_get_auth_url' socket.io event."""
+    event_id = f'oauth2-auth-url-{int(time.time())}'
+
+    if sid not in dcr_sessions:
+        await sio.emit(
+            'oauth2_auth_url',
+            {'status': 'error', 'message': 'No DCR session found.'},
+            to=sid,
+        )
+        return
+
+    session = dcr_sessions[sid]
+    if not session.get('client_id') or not session.get('oauth2_config'):
+        await sio.emit(
+            'oauth2_auth_url',
+            {
+                'status': 'error',
+                'message': 'Client not registered or OAuth2 config missing.',
+            },
+            to=sid,
+        )
+        return
+
+    oauth2_config = session['oauth2_config']
+
+    # Generate PKCE code verifier and challenge
+    code_verifier = secrets.token_urlsafe(32)
+    code_challenge_digest = hashlib.sha256(
+        code_verifier.encode('ascii')
+    ).digest()
+    code_challenge = (
+        base64.urlsafe_b64encode(code_challenge_digest)
+        .rstrip(b'=')
+        .decode('ascii')
+    )
+
+    # Generate state parameter
+    state = secrets.token_urlsafe(16)
+
+    # Store PKCE and state in session
+    session['code_verifier'] = code_verifier
+    session['state'] = state
+
+    # Determine redirect URI
+    redirect_uri = data.get('redirectUri') or session.get('redirect_uri', '')
+    session['redirect_uri'] = redirect_uri
+
+    # Build scope string from config keys
+    scopes = oauth2_config.get('scopes', {})
+    scope_str = ' '.join(scopes.keys()) if scopes else ''
+
+    # Build authorization URL
+    params = {
+        'response_type': 'code',
+        'client_id': session['client_id'],
+        'redirect_uri': redirect_uri,
+        'scope': scope_str,
+        'state': state,
+        'code_challenge': code_challenge,
+        'code_challenge_method': 'S256',
+    }
+    auth_url = f'{oauth2_config["authorization_url"]}?{urlencode(params)}'
+
+    await _emit_debug_log(
+        sid,
+        event_id,
+        'request',
+        {'auth_url': auth_url},
+    )
+
+    await sio.emit(
+        'oauth2_auth_url',
+        {'authUrl': auth_url, 'state': state},
+        to=sid,
+    )
+
+
+@sio.on('oauth2_exchange_code')
+async def handle_oauth2_exchange_code(sid: str, data: dict[str, Any]) -> None:
+    """Handle the 'oauth2_exchange_code' socket.io event."""
+    event_id = f'oauth2-exchange-{int(time.time())}'
+
+    if sid not in dcr_sessions:
+        await sio.emit(
+            'oauth2_token_received',
+            {'status': 'error', 'message': 'No DCR session found.'},
+            to=sid,
+        )
+        return
+
+    session = dcr_sessions[sid]
+
+    # Validate state parameter
+    if data.get('state') != session.get('state'):
+        await sio.emit(
+            'oauth2_token_received',
+            {'status': 'error', 'message': 'State parameter mismatch.'},
+            to=sid,
+        )
+        return
+
+    oauth2_config = session.get('oauth2_config', {})
+    token_url = oauth2_config.get('token_url', '')
+
+    form_data = {
+        'grant_type': 'authorization_code',
+        'code': data.get('code', ''),
+        'redirect_uri': session.get('redirect_uri', ''),
+        'client_id': session.get('client_id', ''),
+        'client_secret': session.get('client_secret', ''),
+        'code_verifier': session.get('code_verifier', ''),
+    }
+
+    await _emit_debug_log(
+        sid,
+        event_id,
+        'request',
+        {
+            'url': token_url,
+            'form_data': {
+                k: v for k, v in form_data.items() if k != 'client_secret'
+            },
+        },
+    )
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            response = await client.post(token_url, data=form_data)
+            token_data = response.json()
+
+        access_token = token_data.get('access_token', '')
+        refresh_token = token_data.get('refresh_token')
+        expires_in = token_data.get('expires_in', 0)
+        token_type = token_data.get('token_type', 'Bearer')
+
+        session['access_token'] = access_token
+        session['refresh_token'] = refresh_token
+        session['token_expires_at'] = int(time.time()) + int(expires_in)
+
+        # Log with partially redacted token
+        redacted_token = _redact_token(access_token)
+
+        await _emit_debug_log(
+            sid,
+            event_id,
+            'response',
+            {
+                'status_code': response.status_code,
+                'token_type': token_type,
+                'expires_in': expires_in,
+                'access_token': redacted_token,
+            },
+        )
+
+        await sio.emit(
+            'oauth2_token_received',
+            {
+                'status': 'success',
+                'expiresIn': expires_in,
+                'tokenType': token_type,
+            },
+            to=sid,
+        )
+
+    except httpx.HTTPError as e:
+        logger.error(
+            f'OAuth2 token exchange failed for {sid}: {e}', exc_info=True
+        )
+        await sio.emit(
+            'oauth2_token_received',
+            {'status': 'error', 'message': str(e)},
+            to=sid,
+        )
+    except Exception as e:
+        logger.error(
+            f'OAuth2 token exchange failed for {sid}: {e}', exc_info=True
+        )
+        await sio.emit(
+            'oauth2_token_received',
+            {'status': 'error', 'message': str(e)},
+            to=sid,
+        )
+
+
+# ==============================================================================
+# DCR/OAuth2 Helper Functions
+# ==============================================================================
+
+_TOKEN_REDACT_PREFIX_LEN = 8
+
+
+def json_payload_for_log(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of the JWT payload suitable for debug logging.
+
+    The signature is not included because this is called before signing.
+    """
+    return dict(payload)
+
+
+def _redact_client_secret(data: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of the response data with client_secret redacted."""
+    redacted = dict(data)
+    if 'client_secret' in redacted:
+        redacted['client_secret'] = '***REDACTED***'
+    return redacted
+
+
+def _redact_token(token: str) -> str:
+    """Return a partially redacted token for debug logging."""
+    if len(token) > _TOKEN_REDACT_PREFIX_LEN:
+        return token[:_TOKEN_REDACT_PREFIX_LEN] + '...'
+    return '***'
+
+
+async def _dcr_post_software_statement(
+    sid: str,
+    event_id: str,
+    target_url: str,
+    software_statement: str,
+    log_payload: dict[str, Any],
+) -> dict[str, Any]:
+    """POST a software statement to a DCR endpoint and return the response.
+
+    Handles debug logging for the request and response, stores client_id
+    and client_secret in dcr_sessions, and emits dcr_registered.
+    """
+    await _emit_debug_log(sid, event_id, 'request', log_payload)
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            target_url,
+            json={'software_statement': software_statement},
+            headers={'Content-Type': 'application/json'},
+        )
+        response_data = response.json()
+
+    dcr_sessions[sid]['client_id'] = response_data.get('client_id')
+    dcr_sessions[sid]['client_secret'] = response_data.get('client_secret')
+
+    await _emit_debug_log(
+        sid,
+        event_id,
+        'response',
+        {
+            'status_code': response.status_code,
+            'response': _redact_client_secret(response_data),
+        },
+    )
+
+    await sio.emit(
+        'dcr_registered',
+        {'status': 'success', 'clientId': response_data.get('client_id')},
+        to=sid,
+    )
+
+    return response_data
+
+
+# ==============================================================================
+# OAuth2 Callback Route
+# ==============================================================================
+
+
+@app.get('/oauth2/callback', response_class=HTMLResponse)
+async def oauth2_callback(request: Request) -> HTMLResponse:
+    """Serve the OAuth2 callback page.
+
+    This page extracts the authorization code and state from the URL,
+    sends them to the opener window via postMessage, and auto-closes.
+    """
+    html_content = """<!DOCTYPE html>
+<html>
+<head><title>OAuth2 Callback</title></head>
+<body>
+<p>Authorization complete. You can close this window.</p>
+<script>
+(function() {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('code');
+    const state = params.get('state');
+    if (window.opener) {
+        window.opener.postMessage(
+            {type: 'oauth2_callback', code: code, state: state},
+            window.location.origin
+        );
+    }
+    setTimeout(function() { window.close(); }, 2000);
+})();
+</script>
+</body>
+</html>"""
+    return HTMLResponse(content=html_content)
+
+
+# ==============================================================================
+# Mount Socket.IO and Static Files
+# ==============================================================================
+
+# NOTE: These mounts must come after all @app route definitions, because
+# FastAPI matches routes before mounts. If these were mounted earlier,
+# routes like /oauth2/callback would be unreachable.
+app.mount('/socket.io', socket_app)
+app.mount('/static', StaticFiles(directory='../frontend/public'), name='static')
 
 
 # ==============================================================================
