@@ -4,6 +4,7 @@ import logging
 import secrets
 import time
 
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urlencode, urlparse, urlunparse
 from uuid import uuid4
@@ -55,13 +56,16 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+_BACKEND_DIR = Path(__file__).resolve().parent
+_FRONTEND_PUBLIC_DIR = str(_BACKEND_DIR.parent / 'frontend' / 'public')
+
 app = FastAPI()
 # NOTE: In a production environment, cors_allowed_origins should be restricted
 # to the specific frontend domain, not a wildcard '*'.
 sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
 socket_app = socketio.ASGIApp(sio)
 
-templates = Jinja2Templates(directory='../frontend/public')
+templates = Jinja2Templates(directory=_FRONTEND_PUBLIC_DIR)
 
 # ==============================================================================
 # State Management
@@ -806,7 +810,7 @@ async def oauth2_callback(request: Request) -> HTMLResponse:
 # FastAPI matches routes before mounts. If these were mounted earlier,
 # routes like /oauth2/callback would be unreachable.
 app.mount('/socket.io', socket_app)
-app.mount('/static', StaticFiles(directory='../frontend/public'), name='static')
+app.mount('/static', StaticFiles(directory=_FRONTEND_PUBLIC_DIR), name='static')
 
 
 # ==============================================================================
